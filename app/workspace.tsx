@@ -145,7 +145,7 @@ export function Workspace({ initialPage }: { initialPage: Page }) {
         {page === "dashboard" && <Dashboard apps={apps} counts={counts} setPage={setPage}/>}
         {page === "applications" && <Applications apps={filtered} allApps={apps} query={query} setQuery={setQuery} statusFilter={statusFilter} setStatusFilter={setStatusFilter} companyFilter={companyFilter} setCompanyFilter={setCompanyFilter} openEditor={openEditor} onDetail={setDetail} onRemove={removeApp}/>}
         {page === "kanban" && <Kanban apps={apps} onStatus={changeStatus} setDetail={setDetail} setDragId={setDragId} dragId={dragId}/>}
-        {page === "resumes" && <Resumes resumes={resumes} setResumes={setResumes} setToast={setToast}/>}
+        {page === "resumes" && <Resumes userId={userId} legacyResumes={resumes} setToast={setToast}/>}
         {page === "ai-matcher" && <Matcher/>}
       </>}
       </div>
@@ -180,7 +180,117 @@ function Applications({apps,allApps,query,setQuery,statusFilter,setStatusFilter,
 
 function Kanban({apps,onStatus,setDetail,setDragId,dragId}:{apps:Application[];onStatus:(id:string,status:Status)=>void;setDetail:(a:Application)=>void;setDragId:(s:string|null)=>void;dragId:string|null}) { return <div className="kanban-scroll"><div className="kanban-board">{statuses.map(status=>{const cards=apps.filter(a=>a.status===status);return <section className={`kanban-column ${dragId?"drag-active":""}`} key={status} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(dragId){onStatus(dragId,status);setDragId(null);}}}><div className="column-head"><span className={`column-dot ${colors[status]}`}/><strong>{status === "Assessment" ? "Online assessment" : status}</strong><span>{cards.length}</span><button onClick={()=>{setDragId(null);}}>···</button></div><div className="kanban-cards">{cards.map(a=><article className="kanban-card" key={a.id} draggable onDragStart={()=>setDragId(a.id)} onClick={()=>setDetail(a)}><div className="kanban-card-top"><span className="company-logo small-logo" style={{backgroundColor:a.color}}>{initials(a.company)}</span><button onClick={e=>{e.stopPropagation();setDetail(a);}}>···</button></div><h3>{a.role}</h3><div className="kanban-company">{a.company}</div><div className="kanban-card-foot"><span>◷ {new Date(`${a.date}T12:00:00`).toLocaleDateString("en-US",{month:"short",day:"numeric"})}</span></div></article>)}<button className="add-card" onClick={()=>document.querySelector<HTMLButtonElement>(".primary-button")?.click()}><Icon name="plus" size={15}/> Add card</button></div></section>})}</div></div>; }
 
-function Resumes({resumes,setResumes,setToast}:{resumes:{name:string;date:string;size:string}[];setResumes:(f:(a:{name:string;date:string;size:string}[])=>{name:string;date:string;size:string}[])=>void;setToast:(s:string)=>void}) { const [drag,setDrag]=useState(false); function addFiles(files:FileList|null){if(!files?.length)return;const next=Array.from(files).map(f=>({name:f.name,date:new Date().toISOString().slice(0,10),size:f.size<1000000?`${Math.max(1,Math.round(f.size/1024))} KB`:`${(f.size/1000000).toFixed(1)} MB`}));setResumes(prev=>[...next,...prev]);setToast(`${next.length} resume${next.length>1?"s":""} added`)} return <div className="resume-layout"><section className="panel upload-panel"><div className="upload-icon"><Icon name="upload" size={21}/></div><h2>Upload a resume</h2><p>Keep your experience ready to go, wherever your search takes you.</p><label className={`dropzone ${drag?"dragging":""}`} onDragOver={e=>{e.preventDefault();setDrag(true)}} onDragLeave={()=>setDrag(false)} onDrop={e=>{e.preventDefault();setDrag(false);addFiles(e.dataTransfer.files)}}><input type="file" accept=".pdf,.doc,.docx" multiple onChange={e=>addFiles(e.target.files)}/><span className="dropzone-icon"><Icon name="upload" size={20}/></span><strong>Click to upload <span>or drag and drop</span></strong><small>PDF or DOCX (max. 10 MB)</small></label><div className="storage-note"><span>ⓘ</span> Files are stored in this browser for this demo. Supabase Storage can be connected later.</div></section><section className="panel resume-list-panel"><div className="panel-head"><div><h2>Your resumes</h2><p>{resumes.length} {resumes.length===1?"file":"files"} available</p></div><button className="subtle-button" onClick={()=>document.querySelector<HTMLInputElement>(".dropzone input")?.click()}><Icon name="plus" size={15}/> Add resume</button></div>{resumes.length?<div className="resume-list">{resumes.map((r,i)=><div className="resume-row" key={`${r.name}${i}`}><div className="pdf-icon">PDF</div><div className="resume-info"><strong>{r.name}</strong><span>Uploaded {new Date(`${r.date}T12:00:00`).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"})} · {r.size}</span></div><span className="default-tag">Ready</span><button aria-label="Delete resume" className="delete-button" onClick={()=>{setResumes(prev=>prev.filter((_,j)=>j!==i));setToast("Resume removed")}}><Icon name="trash" size={16}/></button></div>)}</div>:<Empty title="Your resume library is empty" text="Upload a resume to keep your application materials organized."/>}</section></div>; }
+type StoredResume = { path: string; name: string; createdAt: string | null; size: number | null };
+type LegacyResume = { name: string; date: string; size: string };
+const RESUME_BUCKET = "resumes";
+const MAX_RESUME_BYTES = 5 * 1024 * 1024;
+const SIGNED_URL_SECONDS = 60;
+
+function Resumes({userId,legacyResumes,setToast}:{userId:string|null;legacyResumes:LegacyResume[];setToast:(s:string)=>void}) {
+  const [files,setFiles]=useState<StoredResume[]>([]);
+  const [loading,setLoading]=useState(true);
+  const [uploading,setUploading]=useState(false);
+  const [workingPath,setWorkingPath]=useState<string|null>(null);
+  const [drag,setDrag]=useState(false);
+  const [error,setError]=useState("");
+  const supabase=createClient();
+
+  async function loadFiles(){
+    if(!userId){setFiles([]);setLoading(false);return;}
+    setLoading(true);setError("");
+    try{
+      const {data,error:authError}=await supabase.auth.getUser();
+      if(authError)throw authError;
+      if(!data.user||data.user.id!==userId)throw new Error("Your session changed. Please sign in again.");
+      const {data:objects,error:listError}=await supabase.storage.from(RESUME_BUCKET).list(userId,{limit:100,sortBy:{column:"created_at",order:"desc"}});
+      if(listError)throw listError;
+      setFiles((objects??[]).filter(object=>Boolean(object.id)).map(object=>{
+        const metadata=object.metadata as Record<string,unknown>|null;
+        const rawSize=metadata?.size??metadata?.contentLength;
+        const size=typeof rawSize==="number"?rawSize:typeof rawSize==="string"?Number(rawSize):NaN;
+        return {path:`${userId}/${object.name}`,name:typeof metadata?.originalName==="string"?metadata.originalName:object.name,createdAt:object.created_at??object.updated_at??null,size:Number.isFinite(size)?size:null};
+      }));
+    }catch(loadError){setError(loadError instanceof Error?loadError.message:"Could not load resumes from Supabase Storage.");}
+    finally{setLoading(false);}
+  }
+
+  useEffect(()=>{void loadFiles(); // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[userId]);
+
+  function validatePdf(file:File){
+    if(file.size===0)throw new Error(`${file.name} is empty.`);
+    if(file.size>MAX_RESUME_BYTES)throw new Error(`${file.name} exceeds the 5 MB limit.`);
+    if(file.type!=="application/pdf"||!file.name.toLowerCase().endsWith(".pdf"))throw new Error("PDF files only. Choose a file ending in .pdf.");
+  }
+
+  async function uploadFiles(fileList:FileList|null){
+    if(!fileList?.length)return;
+    setError("");
+    const selected=Array.from(fileList);
+    try{selected.forEach(validatePdf);}catch(validationError){setError(validationError instanceof Error?validationError.message:"Invalid PDF file.");return;}
+    if(!userId){setError("Sign in before uploading a resume.");return;}
+    setUploading(true);
+    try{
+      const {data,error:authError}=await supabase.auth.getUser();
+      if(authError)throw authError;
+      if(!data.user||data.user.id!==userId)throw new Error("Your session changed. Please sign in again.");
+      for(const file of selected){
+        const signature=new TextDecoder().decode(await file.slice(0,5).arrayBuffer());
+        if(signature!=="%PDF-")throw new Error(`${file.name} does not contain a valid PDF header.`);
+        const baseName=file.name.replace(/\.pdf$/i,"").replace(/[^a-zA-Z0-9_-]+/g,"-").replace(/^-+|-+$/g,"").slice(0,60)||"resume";
+        const objectName=`${baseName}-${crypto.randomUUID()}.pdf`;
+        const path=`${data.user.id}/${objectName}`;
+        const {error:uploadError}=await supabase.storage.from(RESUME_BUCKET).upload(path,file,{contentType:"application/pdf",upsert:false,metadata:{originalName:file.name}});
+        if(uploadError)throw uploadError;
+      }
+      setToast(`${selected.length} resume${selected.length===1?"":"s"} uploaded`);
+      await loadFiles();
+    }catch(uploadError){setError(uploadError instanceof Error?uploadError.message:"Resume upload failed.");}
+    finally{setUploading(false);}
+  }
+
+  async function deleteFile(file:StoredResume){
+    if(!userId||!file.path.startsWith(`${userId}/`)){setError("You can only delete files in your own resume folder.");return;}
+    if(!confirm(`Delete ${file.name}?`))return;
+    setWorkingPath(file.path);setError("");
+    try{
+      const {data,error:authError}=await supabase.auth.getUser();
+      if(authError)throw authError;
+      if(!data.user||data.user.id!==userId)throw new Error("Your session changed. Please sign in again.");
+      const {error:removeError}=await supabase.storage.from(RESUME_BUCKET).remove([file.path]);
+      if(removeError)throw removeError;
+      setFiles(current=>current.filter(item=>item.path!==file.path));setToast("Resume deleted");
+    }catch(deleteError){setError(deleteError instanceof Error?deleteError.message:"Could not delete this resume.");}
+    finally{setWorkingPath(null);}
+  }
+
+  async function openSignedFile(file:StoredResume,download=false){
+    if(!userId||!file.path.startsWith(`${userId}/`)){setError("You can only access files in your own resume folder.");return;}
+    const tab=window.open("about:blank","_blank");
+    if(!tab){setError("Allow pop-ups to open your private resume link.");return;}
+    tab.opener=null;setWorkingPath(file.path);setError("");
+    try{
+      const {data,error:authError}=await supabase.auth.getUser();
+      if(authError)throw authError;
+      if(!data.user||data.user.id!==userId)throw new Error("Your session changed. Please sign in again.");
+      const {data:signed,error:signedError}=await supabase.storage.from(RESUME_BUCKET).createSignedUrl(file.path,SIGNED_URL_SECONDS,download?{download:true}:undefined);
+      if(signedError)throw signedError;
+      tab.location.replace(signed.signedUrl);setToast(`Private link expires in ${SIGNED_URL_SECONDS} seconds`);
+    }catch(viewError){tab.close();setError(viewError instanceof Error?viewError.message:"Could not create a private resume link.");}
+    finally{setWorkingPath(null);}
+  }
+
+  const inputId="resume-upload";
+  return <div className="resume-layout">
+    <section className="panel upload-panel"><div className="upload-icon"><Icon name="upload" size={21}/></div><h2>Upload a resume</h2><p>Keep your experience ready to go, wherever your search takes you.</p><label className={`dropzone ${drag?"dragging":""} ${uploading?"disabled":""}`} onDragOver={e=>{e.preventDefault();setDrag(true)}} onDragLeave={()=>setDrag(false)} onDrop={e=>{e.preventDefault();setDrag(false);if(!uploading)void uploadFiles(e.dataTransfer.files)}}><input id={inputId} type="file" accept="application/pdf,.pdf" multiple disabled={uploading} onChange={e=>{void uploadFiles(e.target.files);e.currentTarget.value=""}}/><span className="dropzone-icon"><Icon name="upload" size={20}/></span><strong>{uploading?"Uploading…":<>Click to upload <span>or drag and drop</span></>}</strong><small>PDF only · Up to 5 MB per file</small></label><div className="storage-note"><span>ⓘ</span> Private files are stored in your Supabase account folder. Uploads use your signed-in session.</div>{error&&<div className="storage-error" role="alert">{error}</div>}</section>
+    <section className="panel resume-list-panel"><div className="panel-head"><div><h2>Your resumes</h2><p>{loading?"Loading files…":`${files.length} ${files.length===1?"file":"files"} in private storage`}</p></div><label className="subtle-button" htmlFor={inputId}><Icon name="plus" size={15}/> Add resume</label></div>
+      {loading?<div className="loading"><span className="spinner"/> Loading your private files…</div>:files.length?<div className="resume-list">{files.map(file=><div className="resume-row" key={file.path}><div className="pdf-icon">PDF</div><div className="resume-info"><strong>{file.name}</strong><span>{file.createdAt?`Uploaded ${new Date(file.createdAt).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"})}`:"Upload date unavailable"} · {file.size===null?"Size unavailable":formatFileSize(file.size)}</span></div><div className="resume-actions"><button className="resume-action" disabled={workingPath===file.path} onClick={()=>void openSignedFile(file)}>View</button><button className="resume-action" disabled={workingPath===file.path} onClick={()=>void openSignedFile(file,true)}>Download</button><button aria-label={`Delete ${file.name}`} className="delete-button" disabled={workingPath===file.path} onClick={()=>void deleteFile(file)}><Icon name="trash" size={16}/></button></div></div>)}</div>:<Empty title="Your private resume library is empty" text="Upload a PDF to store it securely in your account."/>}
+      {legacyResumes.length>0&&<div className="legacy-resumes"><strong>Previous browser-only entries ({legacyResumes.length})</strong><p>These old records contain metadata only; the original PDF files were never saved by the demo and cannot be migrated to Storage. They are preserved in this browser. Re-upload each original PDF to add it to private storage.</p>{legacyResumes.map((legacy,index)=><div className="legacy-resume-row" key={`${legacy.name}-${index}`}><span>{legacy.name}</span><small>{legacy.date} · {legacy.size} · Not in cloud storage</small></div>)}</div>}
+    </section>
+  </div>;
+}
+
+function formatFileSize(bytes:number){if(bytes<1024)return `${bytes} B`;if(bytes<1024*1024)return `${(bytes/1024).toFixed(0)} KB`;return `${(bytes/(1024*1024)).toFixed(1)} MB`;}
 
 function Matcher() { const [description,setDescription]=useState("");const [analyzed,setAnalyzed]=useState(false);return <div className="matcher-layout"><section className="panel matcher-input-panel"><div className="matcher-title"><div className="matcher-icon">✳</div><div><h2>Compare your resume to a role</h2><p>Paste a job description to see how your experience lines up.</p></div></div><label className="field-label" htmlFor="job-description">JOB DESCRIPTION</label><textarea id="job-description" placeholder="Paste the job description here…" value={description} onChange={e=>{setDescription(e.target.value);setAnalyzed(false)}}/><div className="matcher-foot"><span>{description.length} characters</span><button className="primary-button" disabled={description.trim().length<20} onClick={()=>setAnalyzed(true)}>✳ &nbsp; Analyze match</button></div><div className="mock-note"><span>ⓘ</span> <span><strong>Demo analysis</strong> — This is a sample UI. Connect an AI provider to analyze real job descriptions.</span></div></section>{analyzed?<section className="matcher-results"><div className="panel score-panel"><div className="score-circle"><span>82</span><small>% match</small></div><div><span className="result-kicker">MOCK ANALYSIS</span><h2>Strong alignment</h2><p>Your experience aligns with the role’s core product design requirements.</p></div><span className="demo-badge">Sample data</span></div><div className="panel skills-panel"><h2>Skills alignment</h2><p>Based on this sample analysis</p><div className="skills-columns"><div><h3><span className="skill-check">✓</span> Matching skills</h3>{["Product design","Figma","Design systems","User research","Prototyping"].map(s=><span className="skill-tag match" key={s}>{s}</span>)}</div><div><h3><span className="skill-miss">＋</span> Skills to highlight</h3>{["A/B testing","SQL analytics","Growth experiments"].map(s=><span className="skill-tag missing" key={s}>{s}</span>)}</div></div><div className="suggestion"><span>✳</span><p><strong>Suggestion</strong> Add a project that shows how you used experiments to improve conversion. It could help strengthen your application.</p></div></div></section>:<section className="panel matcher-empty"><div className="empty-illustration"><div className="empty-paper">▤</div><div className="empty-spark">✳</div></div><h2>Your next role could be a great fit</h2><p>Paste a job description above to get a clear view of where your experience shines.</p><div className="empty-step"><span>1</span> Paste a job description <Icon name="arrow" size={14}/><span>2</span> Explore your match</div></section>}</div>; }
 
