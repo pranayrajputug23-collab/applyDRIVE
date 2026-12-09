@@ -1,13 +1,55 @@
-/**
- * Replace this empty schema with Supabase-generated types when the database
- * schema is created. Keeping the client typed now avoids untyped client use.
- */
 export type Database = {
   public: {
-    Tables: Record<string, never>;
-    Views: Record<string, never>;
-    Functions: Record<string, never>;
-    Enums: Record<string, never>;
-    CompositeTypes: Record<string, never>;
+    Tables: {
+      applications: {
+        Row: {
+          id: string;
+          user_id: string;
+          company: string;
+          job_title: string;
+          location: string | null;
+          salary: string | null;
+          status: string;
+          job_url: string | null;
+          job_description: string | null;
+          notes: string | null;
+          applied_at: string;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          user_id: string;
+          company: string;
+          job_title: string;
+          location?: string | null;
+          salary?: string | null;
+          status?: string;
+          job_url?: string | null;
+          job_description?: string | null;
+          notes?: string | null;
+          applied_at?: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          user_id?: string;
+          company?: string;
+          job_title?: string;
+          location?: string | null;
+          salary?: string | null;
+          status?: string;
+          job_url?: string | null;
+          job_description?: string | null;
+          notes?: string | null;
+          applied_at?: string;
+          created_at?: string;
+        };
+        Relationships: [];
+      };
+    };
+    Views: { [_ in never]: never };
+    Functions: { [_ in never]: never };
+    Enums: { [_ in never]: never };
+    CompositeTypes: { [_ in never]: never };
   };
 };
